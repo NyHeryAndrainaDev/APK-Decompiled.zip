@@ -1,0 +1,163 @@
+
+name: Android APK Decompiler
+
+on:
+  workflow_dispatch:
+
+  push:
+    paths:
+      - 'application.apk'
+      - '.github/workflows/decompile.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  decompile:
+    name: Decompile Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          if [ ! -f "application.apk" ]; then
+            echo "::error::application.apk introuvable à la racine."
+            exit 1
+          fi
+
+          mkdir -p output
+          cp application.apk output/original.apk
+
+          echo "APK size:"
+          du -h application.apk
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Apktool and utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apktool unzip zip jq
+
+      - name: Download JADX
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p "$RUNNER_TEMP/jadx"
+
+          URL=$(curl -fsSL \
+            https://api.github.com/repos/skylot/jadx/releases/latest \
+            | jq -r '.assets[]
+              | select(.name | test("^jadx-[0-9].*\\.zip$"))
+              | .browser_download_url' \
+            | head -n 1)
+
+          if [ -z "$URL" ]; then
+            echo "::error::JADX download URL not found"
+            exit 1
+          fi
+
+          curl -fL "$URL" -o "$RUNNER_TEMP/jadx.zip"
+
+          unzip -q "$RUNNER_TEMP/jadx.zip" \
+            -d "$RUNNER_TEMP/jadx"
+
+          JADX_BIN=$(find "$RUNNER_TEMP/jadx" \
+            -type f -path '*/bin/jadx' -print -quit)
+
+          if [ -z "$JADX_BIN" ]; then
+            echo "::error::JADX executable not found"
+            exit 1
+          fi
+
+          chmod +x "$JADX_BIN"
+
+          echo "JADX_BIN=$JADX_BIN" >> "$GITHUB_ENV"
+
+      - name: Extract original APK contents
+        run: |
+          mkdir -p output/raw_apk
+          unzip -q application.apk -d output/raw_apk
+
+      - name: Decompile Java source with JADX
+        shell: bash
+        run: |
+          mkdir -p output/jadx
+
+          if "$JADX_BIN" \
+            --show-bad-code \
+            --deobf \
+            -d output/jadx \
+            application.apk; then
+            echo "JADX completed."
+          else
+            echo "::warning::JADX encountered decompilation errors."
+          fi
+
+      - name: Decode resources and Smali with Apktool
+        shell: bash
+        run: |
+          mkdir -p output/apktool
+
+          if apktool d -f \
+            application.apk \
+            -o output/apktool; then
+            echo "Apktool completed."
+          else
+            echo "::warning::Apktool encountered decoding errors."
+          fi
+
+      - name: Generate report
+        shell: bash
+        run: |
+          cat > output/REPORT.txt <<EOF
+          ANDROID APK DECOMPILATION REPORT
+
+          Original file: application.apk
+          Date: $(date -u)
+
+          JAVA:
+          $(java -version 2>&1)
+
+          JADX:
+          $("$JADX_BIN" --version 2>&1 || true)
+
+          APKTOOL:
+          $(apktool --version 2>&1 || true)
+
+          APK SHA256:
+          $(sha256sum output/original.apk)
+
+          OUTPUT:
+          - original.apk
+          - raw_apk/
+          - jadx/
+          - apktool/
+
+          NOTE:
+          Decompiled Java code may be incomplete.
+          Smali files preserve lower-level bytecode.
+          EOF
+
+      - name: Create ZIP archive
+        run: |
+          cd output
+          zip -qr -9 ../APK_Decompiled.zip .
+
+      - name: Upload decompiled project
+        uses: actions/upload-artifact@v4
+        with:
+          name: APK-Decompiled
+          path: APK_Decompiled.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
