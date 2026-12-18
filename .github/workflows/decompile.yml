@@ -1,5 +1,5 @@
 
-name: Android APK Decompiler
+name: APK Native Decompiler PRO
 
 on:
   workflow_dispatch:
@@ -14,9 +14,9 @@ permissions:
 
 jobs:
   decompile:
-    name: Decompile Android APK
+    name: Extract, Analyze and Decompile Native Libraries
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 180
 
     steps:
       - name: Checkout repository
@@ -25,139 +25,357 @@ jobs:
       - name: Verify APK
         shell: bash
         run: |
-          if [ ! -f "application.apk" ]; then
-            echo "::error::application.apk introuvable à la racine."
+          set -e
+
+          if [ ! -f application.apk ]; then
+            echo "::error::application.apk introuvable."
             exit 1
           fi
 
-          mkdir -p output
-          cp application.apk output/original.apk
-
-          echo "APK size:"
+          echo "APK detected:"
           du -h application.apk
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Install Apktool and utilities
+      - name: Install analysis tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y apktool unzip zip jq
+          sudo apt-get install -y \
+            binutils \
+            file \
+            unzip \
+            zip \
+            jq
 
-      - name: Download JADX
+      - name: Download Ghidra
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/jadx"
+          mkdir -p "$RUNNER_TEMP/ghidra"
+
+          echo "Finding latest Ghidra release..."
 
           URL=$(curl -fsSL \
-            https://api.github.com/repos/skylot/jadx/releases/latest \
-            | jq -r '.assets[]
-              | select(.name | test("^jadx-[0-9].*\\.zip$"))
-              | .browser_download_url' \
-            | head -n 1)
+            https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+            | jq -r '[.assets[]
+              | select(.name | test("^ghidra_.*_PUBLIC_.*\\.zip$"))]
+              | first
+              | .browser_download_url // empty')
 
           if [ -z "$URL" ]; then
-            echo "::error::JADX download URL not found"
+            echo "::error::Ghidra download URL not found."
             exit 1
           fi
 
-          curl -fL "$URL" -o "$RUNNER_TEMP/jadx.zip"
+          echo "Downloading Ghidra..."
 
-          unzip -q "$RUNNER_TEMP/jadx.zip" \
-            -d "$RUNNER_TEMP/jadx"
+          curl -fL "$URL" \
+            -o "$RUNNER_TEMP/ghidra.zip"
 
-          JADX_BIN=$(find "$RUNNER_TEMP/jadx" \
-            -type f -path '*/bin/jadx' -print -quit)
+          unzip -q "$RUNNER_TEMP/ghidra.zip" \
+            -d "$RUNNER_TEMP/ghidra"
 
-          if [ -z "$JADX_BIN" ]; then
-            echo "::error::JADX executable not found"
+          GHIDRA_BIN=$(find "$RUNNER_TEMP/ghidra" \
+            -type f -name analyzeHeadless -print -quit)
+
+          if [ -z "$GHIDRA_BIN" ]; then
+            echo "::error::Ghidra Headless not found."
             exit 1
           fi
 
-          chmod +x "$JADX_BIN"
+          GHIDRA_HOME=$(dirname "$GHIDRA_BIN")
 
-          echo "JADX_BIN=$JADX_BIN" >> "$GITHUB_ENV"
+          echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
 
-      - name: Extract original APK contents
-        run: |
-          mkdir -p output/raw_apk
-          unzip -q application.apk -d output/raw_apk
+          chmod +x "$GHIDRA_BIN"
 
-      - name: Decompile Java source with JADX
+          "$GHIDRA_BIN" -help >/dev/null 2>&1 || true
+
+      - name: Extract native libraries only
         shell: bash
         run: |
-          mkdir -p output/jadx
+          set -euo pipefail
 
-          if "$JADX_BIN" \
-            --show-bad-code \
-            --deobf \
-            -d output/jadx \
-            application.apk; then
-            echo "JADX completed."
-          else
-            echo "::warning::JADX encountered decompilation errors."
+          mkdir -p output/libraries
+          mkdir -p output/analysis
+
+          unzip -Z1 application.apk \
+            | grep -E '^lib/[^/]+/.+\.so$' \
+            > "$RUNNER_TEMP/so_list.txt" || true
+
+          COUNT=0
+
+          while IFS= read -r SO_PATH; do
+
+            [ -n "$SO_PATH" ] || continue
+
+            case "$SO_PATH" in
+              *../*|../*|/*) continue ;;
+            esac
+
+            COUNT=$((COUNT + 1))
+
+            RELATIVE_PATH="${SO_PATH#lib/}"
+            DEST="output/libraries/$RELATIVE_PATH"
+
+            mkdir -p "$(dirname "$DEST")"
+
+            unzip -p application.apk "$SO_PATH" > "$DEST"
+
+            echo "Extracted: $RELATIVE_PATH"
+
+          done < "$RUNNER_TEMP/so_list.txt"
+
+          echo "TOTAL_SO=$COUNT" >> "$GITHUB_ENV"
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No native libraries found."
+            exit 1
           fi
 
-      - name: Decode resources and Smali with Apktool
+      - name: Create Ghidra decompiler script
         shell: bash
         run: |
-          mkdir -p output/apktool
+          mkdir -p "$RUNNER_TEMP/ghidra_scripts"
 
-          if apktool d -f \
-            application.apk \
-            -o output/apktool; then
-            echo "Apktool completed."
-          else
-            echo "::warning::Apktool encountered decoding errors."
-          fi
+          cat > "$RUNNER_TEMP/ghidra_scripts/ExportDecompiled.java" <<'JAVA'
+          import ghidra.app.decompiler.*;
+          import ghidra.app.script.GhidraScript;
+          import ghidra.program.model.listing.*;
+          import java.io.*;
 
-      - name: Generate report
+          public class ExportDecompiled extends GhidraScript {
+
+              @Override
+              public void run() throws Exception {
+
+                  String[] args = getScriptArgs();
+
+                  if (args.length < 1) {
+                      printerr("Missing output file argument.");
+                      return;
+                  }
+
+                  File output = new File(args[0]);
+                  output.getParentFile().mkdirs();
+
+                  DecompInterface decompiler = new DecompInterface();
+
+                  decompiler.toggleCCode(true);
+                  decompiler.toggleSyntaxTree(true);
+                  decompiler.setSimplificationStyle("decompile");
+
+                  if (!decompiler.openProgram(currentProgram)) {
+                      printerr("Unable to open program.");
+                      return;
+                  }
+
+                  int total = 0;
+                  int success = 0;
+
+                  try (PrintWriter writer =
+                      new PrintWriter(new FileWriter(output))) {
+
+                      writer.println(
+                          "/* Decompiled with Ghidra */");
+                      writer.println(
+                          "/* Reconstructed pseudocode, not original source */");
+                      writer.println();
+
+                      FunctionIterator functions =
+                          currentProgram.getFunctionManager()
+                          .getFunctions(true);
+
+                      while (functions.hasNext()) {
+
+                          Function function = functions.next();
+                          total++;
+
+                          writer.println(
+                              "\n/* Function: " +
+                              function.getName() + " */\n");
+
+                          try {
+
+                              DecompileResults result =
+                                  decompiler.decompileFunction(
+                                      function, 120, monitor);
+
+                              if (result.decompileCompleted()
+                                  && result.getDecompiledFunction() != null) {
+
+                                  writer.println(
+                                      result.getDecompiledFunction().getC());
+
+                                  success++;
+
+                              } else {
+
+                                  writer.println(
+                                      "/* Decompilation failed: " +
+                                      result.getErrorMessage() + " */");
+                              }
+
+                          } catch (Exception e) {
+
+                              writer.println(
+                                  "/* Error: " + e.getMessage() + " */");
+                          }
+                      }
+
+                      writer.println("\n/* SUMMARY */");
+                      writer.println("/* Functions found: " + total + " */");
+                      writer.println("/* Successfully decompiled: " +
+                          success + " */");
+
+                  } finally {
+                      decompiler.dispose();
+                  }
+
+                  println("Functions found: " + total);
+                  println("Functions decompiled: " + success);
+                  println("Output: " + output.getAbsolutePath());
+              }
+          }
+          JAVA
+
+      - name: Analyze and decompile native libraries
         shell: bash
         run: |
-          cat > output/REPORT.txt <<EOF
-          ANDROID APK DECOMPILATION REPORT
+          set -uo pipefail
 
-          Original file: application.apk
-          Date: $(date -u)
+          INDEX="output/REPORT.txt"
 
-          JAVA:
-          $(java -version 2>&1)
+          echo "APK NATIVE DECOMPILATION REPORT" > "$INDEX"
+          echo "================================" >> "$INDEX"
 
-          JADX:
-          $("$JADX_BIN" --version 2>&1 || true)
+          COUNT=0
 
-          APKTOOL:
-          $(apktool --version 2>&1 || true)
+          while IFS= read -r -d '' SO; do
 
-          APK SHA256:
-          $(sha256sum output/original.apk)
+            COUNT=$((COUNT + 1))
 
-          OUTPUT:
-          - original.apk
-          - raw_apk/
-          - jadx/
-          - apktool/
+            NAME=$(basename "$SO")
+            ABI=$(basename "$(dirname "$SO")")
 
-          NOTE:
-          Decompiled Java code may be incomplete.
-          Smali files preserve lower-level bytecode.
-          EOF
+            DIR="output/analysis/$ABI/$NAME"
 
-      - name: Create ZIP archive
+            mkdir -p "$DIR"
+
+            echo "================================"
+            echo "Analyzing $NAME ($ABI)"
+
+            file "$SO" > "$DIR/file_info.txt" 2>&1 || true
+
+            readelf -h "$SO" \
+              > "$DIR/elf_header.txt" 2>&1 || true
+
+            readelf -d "$SO" \
+              > "$DIR/dependencies.txt" 2>&1 || true
+
+            nm -D --defined-only "$SO" \
+              > "$DIR/exported_symbols.txt" 2>&1 || true
+
+            readelf --dyn-syms "$SO" \
+              > "$DIR/dynamic_symbols.txt" 2>&1 || true
+
+            strings -a -n 4 "$SO" \
+              > "$DIR/strings.txt" 2>&1 || true
+
+            sha256sum "$SO" > "$DIR/sha256.txt"
+
+            echo "Starting Ghidra..."
+
+            GHIDRA_PROJECT="$RUNNER_TEMP/ghidra_projects"
+            PROJECT_NAME="native_${COUNT}"
+
+            mkdir -p "$GHIDRA_PROJECT"
+
+            DECOMPILE_STATUS="FAILED"
+
+            if "$GHIDRA_HOME/analyzeHeadless" \
+              "$GHIDRA_PROJECT" \
+              "$PROJECT_NAME" \
+              -import "$SO" \
+              -scriptPath "$RUNNER_TEMP/ghidra_scripts" \
+              -postScript ExportDecompiled.java \
+              "$DIR/decompiled.c" \
+              > "$DIR/ghidra_log.txt" 2>&1; then
+
+              DECOMPILE_STATUS="SUCCESS"
+
+            else
+
+              echo "::warning::Ghidra failed for $NAME"
+
+            fi
+
+            {
+              echo "LIBRARY: $NAME"
+              echo "ABI: $ABI"
+              echo "SIZE: $(du -h "$SO" | cut -f1)"
+              echo "GHIDRA: $DECOMPILE_STATUS"
+              echo ""
+              echo "FILE INFORMATION:"
+              cat "$DIR/file_info.txt"
+              echo ""
+              echo "ARCHITECTURE:"
+              grep -E 'Class:|Machine:|Type:' \
+                "$DIR/elf_header.txt" || true
+              echo ""
+              echo "DEPENDENCIES:"
+              grep 'NEEDED' "$DIR/dependencies.txt" || true
+              echo ""
+              echo "EXPORTED SYMBOLS:"
+              wc -l < "$DIR/exported_symbols.txt"
+              echo ""
+              echo "DECOMPILED CODE:"
+              if [ -f "$DIR/decompiled.c" ]; then
+                wc -l < "$DIR/decompiled.c"
+              else
+                echo "Not generated"
+              fi
+            } > "$DIR/REPORT.txt"
+
+            {
+              echo ""
+              echo "[$COUNT] $ABI/$NAME"
+              echo "Ghidra: $DECOMPILE_STATUS"
+              echo "Analysis: $DIR"
+            } >> "$INDEX"
+
+          done < <(
+            find output/libraries \
+              -type f -name '*.so' -print0
+          )
+
+          echo "" >> "$INDEX"
+          echo "TOTAL LIBRARIES: $COUNT" >> "$INDEX"
+
+      - name: Create lightweight ZIP
+        shell: bash
         run: |
           cd output
-          zip -qr -9 ../APK_Decompiled.zip .
 
-      - name: Upload decompiled project
+          zip -qr -9 \
+            ../Native_Decompiled_PRO.zip \
+            libraries \
+            analysis \
+            REPORT.txt
+
+          echo "Final archive:"
+          du -h ../Native_Decompiled_PRO.zip
+
+      - name: Upload result
         uses: actions/upload-artifact@v4
         with:
-          name: APK-Decompiled
-          path: APK_Decompiled.zip
+          name: Native-Decompiled-PRO
+          path: Native_Decompiled_PRO.zip
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
