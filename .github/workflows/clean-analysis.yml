@@ -1,0 +1,70 @@
+
+name: Clean Analysis ZIP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find analysis ZIP
+        id: findzip
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP=$(find . -maxdepth 3 -type f \
+            -name "*.zip" \
+            ! -name "Analysis_Clean.zip" \
+            | head -n 1)
+
+          if [ -z "$ZIP" ]; then
+            echo "Aucun ZIP d'analyse trouvé."
+            exit 1
+          fi
+
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "ZIP trouvé : $ZIP"
+
+      - name: Extract analysis ZIP
+        run: |
+          mkdir -p temp_analysis
+          unzip -q "${{ steps.findzip.outputs.zip }}" -d temp_analysis
+
+      - name: Remove native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Recherche des bibliothèques natives..."
+
+          find temp_analysis -type f \( \
+            -iname "*.so" -o \
+            -iname "*.dll" -o \
+            -iname "*.dylib" -o \
+            -iname "*.a" -o \
+            -iname "*.o" \
+          \) -print -delete
+
+          echo "Nettoyage terminé."
+
+      - name: Rebuild clean ZIP
+        run: |
+          cd temp_analysis
+          zip -qr -9 ../Analysis_Clean.zip .
+
+      - name: Upload clean ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Analysis-Without-Libraries
+          path: Analysis_Clean.zip
+          if-no-files-found: error
+          retention-days: 30
