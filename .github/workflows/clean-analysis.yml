@@ -5,66 +5,120 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
   clean:
+    name: Remove Native Libraries
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download latest successful analysis
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ github.token }}
+          workflow: decompile.yml
+          workflow_conclusion: success
+          name: Native-Decompiled-PRO
+          path: downloaded
+          if_no_artifact_found: fail
+
       - name: Find analysis ZIP
-        id: findzip
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP=$(find . -maxdepth 3 -type f \
-            -name "*.zip" \
-            ! -name "Analysis_Clean.zip" \
-            | head -n 1)
+          ZIP=$(find downloaded -type f -name '*.zip' -print -quit)
 
           if [ -z "$ZIP" ]; then
-            echo "Aucun ZIP d'analyse trouvé."
+            echo "::error::Analysis ZIP not found in downloaded artifact."
+            find downloaded -type f
             exit 1
           fi
 
-          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
-          echo "ZIP trouvé : $ZIP"
+          echo "Found: $ZIP"
+          echo "INPUT_ZIP=$ZIP" >> "$GITHUB_ENV"
 
       - name: Extract analysis ZIP
-        run: |
-          mkdir -p temp_analysis
-          unzip -q "${{ steps.findzip.outputs.zip }}" -d temp_analysis
-
-      - name: Remove native libraries
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Recherche des bibliothèques natives..."
+          mkdir -p temp_analysis
 
-          find temp_analysis -type f \( \
-            -iname "*.so" -o \
-            -iname "*.dll" -o \
-            -iname "*.dylib" -o \
-            -iname "*.a" -o \
-            -iname "*.o" \
-          \) -print -delete
+          unzip -q "$INPUT_ZIP" -d temp_analysis
 
-          echo "Nettoyage terminé."
+          echo "Extraction completed."
+
+      - name: Remove all SO libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Searching for native libraries..."
+
+          BEFORE=$(find temp_analysis -type f \
+            -iname '*.so' | wc -l)
+
+          echo "Libraries found: $BEFORE"
+
+          find temp_analysis -type f \
+            -iname '*.so' -print -delete
+
+          # Remove empty directories
+          find temp_analysis -depth \
+            -type d -empty -delete
+
+          AFTER=$(find temp_analysis -type f \
+            -iname '*.so' | wc -l)
+
+          echo "Remaining SO files: $AFTER"
+
+          if [ "$AFTER" -ne 0 ]; then
+            echo "::error::Some SO libraries remain."
+            exit 1
+          fi
+
+          echo "Removed libraries: $BEFORE"
 
       - name: Rebuild clean ZIP
+        shell: bash
         run: |
-          cd temp_analysis
-          zip -qr -9 ../Analysis_Clean.zip .
+          set -euo pipefail
 
-      - name: Upload clean ZIP
+          cd temp_analysis
+
+          zip -qr -9 \
+            "$GITHUB_WORKSPACE/Analysis_Clean.zip" .
+
+          cd "$GITHUB_WORKSPACE"
+
+          echo "Final ZIP:"
+          du -h Analysis_Clean.zip
+
+      - name: Verify final ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unzip -Z1 Analysis_Clean.zip \
+            | grep -Ei '\.so$' && {
+              echo "::error::SO library detected in final ZIP."
+              exit 1
+            } || true
+
+          echo "ZIP verification successful."
+
+      - name: Upload cleaned analysis
         uses: actions/upload-artifact@v4
         with:
           name: Analysis-Without-Libraries
           path: Analysis_Clean.zip
           if-no-files-found: error
           retention-days: 30
+          compression-level: 0
